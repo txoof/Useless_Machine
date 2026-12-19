@@ -158,6 +158,39 @@ ANGLE_MAX = 180
 # step for a retreat program
 SOFT_LANDING = (None, None, 0.25)
 
+# Stage 8: per-run variety. Each attack/retreat program (except ret_fault)
+# is converted ONCE at boot into a descriptor whose numeric fields are
+# (lo, hi) ranges, and a concrete program is sampled from it each time a
+# program is dispatched (build_descriptor / sample_program). Only the
+# numbers inside existing steps vary -- never the step count, order,
+# direction, pauses-vs-moves, or colors. All TUNABLE.
+#
+# Angle jitter for waypoint k is +/- min(ANGLE_JITTER_MAX,
+#   ANGLE_JITTER_GAP_FRACTION * gap to previous waypoint,
+#   ANGLE_JITTER_GAP_FRACTION * gap to next waypoint,
+#   ANGLE_JITTER_GAP_FRACTION * distance to HOME_LOW and to HOME_HIGH).
+# With the fraction < 0.5, two neighbours can each move at most
+# 0.3 * gap toward each other, so at least 0.4 * gap always separates them
+# -- order/direction between consecutive waypoints can never flip or
+# collapse, and a jittered angle never leaves HOME_LOW..HOME_HIGH (so the
+# safety clamp never alters it). validate_descriptor() re-checks this from
+# the worst-case range ends at boot.
+ANGLE_JITTER_MAX = 4.0           # degrees, hard cap on any waypoint's jitter
+ANGLE_JITTER_GAP_FRACTION = 0.3  # must stay < 0.5 (see above)
+# Waypoints within this many degrees of HOME_LOW/HOME_HIGH (the switch
+# endpoints, and the HOME_LOW+2 peek-a-boo dips) are NEVER jittered: the
+# endpoints must still reach their switches, and the dips must not creep
+# closer to the limit switch.
+ANGLE_JITTER_STOP_MARGIN = 3.0
+# Move speed range: authored deg/sec * (1 +/- SPEED_JITTER_FRAC). For moves
+# INTO a stop-margin waypoint (switch approaches / dips) the range is
+# one-sided, (1 - SPEED_JITTER_FRAC)..1, so they are never faster than
+# authored.
+SPEED_JITTER_FRAC = 0.15
+# Pause duration range: authored secs * (1 +/- PAUSE_JITTER_FRAC).
+# SOFT_LANDING steps are left fixed.
+PAUSE_JITTER_FRAC = 0.25
+
 ##### /CONSTANTS #####
 
 def heart_beat(t=10):
@@ -198,6 +231,16 @@ servo = pwmio.PWMOut(SERVO_PWM_PHY, duty_cycle=2**15, frequency=50)
 pixels = neopixel.NeoPixel(PIXEL_PWM_PHY, NUM_PIX, brightness=PIX_BRIGHT_MAX,
                            auto_write=False)
 ##### /PIN OBJECTS #####
+
+def send_shutdown_pulse():
+    '''Pulse the relay-off pin to release the latching relay and let the
+    board power down. This is the one place the pulse itself lives -- the
+    normal timed shutdown and the boot-time descriptor-validation failsafe
+    both call this instead of toggling relay_pin directly.'''
+    print('sending shutdown pulse')
+    relay_pin.value = True
+    time.sleep(1)
+    relay_pin.value = False
 
 def map_range(a, b, s):
     '''Map range (min a, max a) to range (min b, max b) for value s
@@ -596,6 +639,125 @@ def find_index(current_angle, program, attack=True):
 
     return i
 
+def _near_stop(angle):
+    '''True if a waypoint is within ANGLE_JITTER_STOP_MARGIN of (or beyond)
+    HOME_LOW/HOME_HIGH -- such waypoints are never angle-jittered'''
+    return (angle - HOME_LOW < ANGLE_JITTER_STOP_MARGIN
+            or HOME_HIGH - angle < ANGLE_JITTER_STOP_MARGIN)
+
+def build_descriptor(program):
+    '''Stage 8: convert a fixed program into a descriptor: same steps, same
+    shape, but each jittered numeric field becomes a (lo, hi) range (fixed
+    fields stay plain values; None and colors pass through). See the
+    ANGLE/SPEED/PAUSE_JITTER constants for the bounds.'''
+    frac = ANGLE_JITTER_GAP_FRACTION
+    # indices of waypoint (angle-bearing) steps; pauses are skipped so a
+    # waypoint's neighbours are the waypoints before/after it in the program
+    wp = [k for k, s in enumerate(program) if s[0] is not None]
+    desc = []
+    for k, step in enumerate(program):
+        if step == SOFT_LANDING:
+            desc.append(step)
+            continue
+        angle, speed, pause_s = step[0], step[1], step[2]
+        rest = tuple(step[3:])  # color, if present (3-tuples stay 3-tuples)
+
+        if angle is not None:
+            if _near_stop(angle):
+                bound = 0.0
+            else:
+                pos = wp.index(k)
+                bound = min(ANGLE_JITTER_MAX,
+                            frac * (angle - HOME_LOW),
+                            frac * (HOME_HIGH - angle))
+                if pos > 0:
+                    bound = min(bound,
+                                frac * abs(angle - program[wp[pos - 1]][0]))
+                if pos < len(wp) - 1:
+                    bound = min(bound,
+                                frac * abs(program[wp[pos + 1]][0] - angle))
+            if bound > 0:
+                angle = (angle - bound, angle + bound)
+
+        if speed is not None and not pause_s:
+            if step[0] is not None and _near_stop(step[0]):
+                speed = (speed * (1 - SPEED_JITTER_FRAC), speed)
+            else:
+                speed = (speed * (1 - SPEED_JITTER_FRAC),
+                         speed * (1 + SPEED_JITTER_FRAC))
+
+        if pause_s:
+            pause_s = (pause_s * (1 - PAUSE_JITTER_FRAC),
+                       pause_s * (1 + PAUSE_JITTER_FRAC))
+
+        desc.append((angle, speed, pause_s) + rest)
+    return desc
+
+def _range_ends(f):
+    '''(lo, hi) of a descriptor field, whether ranged or fixed'''
+    return f if isinstance(f, tuple) else (f, f)
+
+def validate_descriptor(name, program, desc):
+    '''Stage 8 boot-time sanity check, from worst-case range ends: every pair
+    of consecutive waypoints keeps its original direction with > 0.01 deg
+    to spare (move_direction's threshold), jittered angles stay inside
+    HOME_LOW..HOME_HIGH, and speeds/pauses stay positive. Raises ValueError
+    -- deterministic for the fixed program tables, so it can only fire on a
+    bad edit to them or to the jitter constants.'''
+    prev_k = None
+    for k, step in enumerate(program):
+        d = desc[k]
+        if len(d) != len(step):
+            raise ValueError(f'{name} step {k}: shape changed')
+        if step[2]:
+            if _range_ends(d[2])[0] <= 0:
+                raise ValueError(f'{name} step {k}: pause not positive')
+        if step[1] is not None and not step[2]:
+            if _range_ends(d[1])[0] <= 0:
+                raise ValueError(f'{name} step {k}: speed not positive')
+        if step[0] is None:
+            continue
+        lo, hi = _range_ends(d[0])
+        if isinstance(d[0], tuple) and (lo < HOME_LOW or hi > HOME_HIGH):
+            raise ValueError(f'{name} step {k}: jitter leaves home range')
+        if prev_k is not None:
+            plo, phi = _range_ends(desc[prev_k][0])
+            orig = step[0] - program[prev_k][0]
+            if orig > 0 and not lo - phi > 0.01:
+                raise ValueError(f'{name} step {k}: order not preserved')
+            if orig < 0 and not plo - hi > 0.01:
+                raise ValueError(f'{name} step {k}: order not preserved')
+            if orig == 0 and (plo != phi or lo != hi):
+                raise ValueError(f'{name} step {k}: equal waypoints jittered')
+        prev_k = k
+    return desc
+
+def sample_program(desc):
+    '''Stage 8: draw one concrete program (plain list of step tuples, exactly
+    the format the dispatch/planner code has always consumed) from a
+    descriptor. Called once per dispatch, never per step/tick.'''
+    def pick(f):
+        if isinstance(f, tuple):
+            return random.uniform(f[0], f[1])
+        return f
+    program = []
+    for d in desc:
+        if d == SOFT_LANDING:
+            program.append(d)
+        else:
+            program.append((pick(d[0]), pick(d[1]), pick(d[2])) + tuple(d[3:]))
+    return program
+
+def print_program(program):
+    '''log a sampled program compactly'''
+    parts = []
+    for s in program:
+        if s[2]:
+            parts.append(f'pause {s[2]:.2f}s')
+        elif s[0] is not None:
+            parts.append(f'{s[0]:.1f}@{s[1]:.0f}')
+    print('  steps: ' + ', '.join(parts))
+
 
 
 ##### STATES #####
@@ -725,6 +887,28 @@ ret_dict = {'R.Standard': ret_standard,
 ret_fault = [(HOME_LOW, 60, None, YELLOW),
              (None, None, 0.25)]
 
+# Stage 8: randomized descriptors, built and validated once at boot from the
+# fixed programs above (same names/keys as att_dict/ret_dict). Each dispatch
+# samples a fresh concrete program from the chosen descriptor. ret_fault is
+# deliberately NOT here -- the safety path stays fixed and deterministic.
+att_desc_dict = {}
+ret_desc_dict = {}
+try:
+    for _name, _prog in att_dict.items():
+        att_desc_dict[_name] = validate_descriptor(_name, _prog,
+                                                   build_descriptor(_prog))
+    for _name, _prog in ret_dict.items():
+        ret_desc_dict[_name] = validate_descriptor(_name, _prog,
+                                                   build_descriptor(_prog))
+except ValueError:
+    # A bad descriptor here means the relay is latched (that's what's
+    # powering this board) with no path to the main loop's shutdown logic.
+    # Pulse the relay off the same way a normal timed shutdown does before
+    # giving up -- there's no recovering from a bad descriptor at boot, but
+    # the board must not be left stuck on and draining the battery.
+    send_shutdown_pulse()
+    raise
+
 # Set default programs
 att_default = 'A.Standard'
 ret_default = 'R.Standard'
@@ -831,10 +1015,7 @@ while True:
     step_pixel_fade()
 
     if parked and timedout and state != STATE_SHUTDOWN:
-        print('sending shutdown pulse')
-        relay_pin.value = True
-        time.sleep(1)
-        relay_pin.value = False
+        send_shutdown_pulse()
         state = STATE_SHUTDOWN
 
     if fault_retreat_pending:
@@ -854,12 +1035,13 @@ while True:
         # always run standard program on first run
         if first_run:
             print(f'first run after boot using default program: {att_default}')
-            program = att_dict[att_default]
+            program = sample_program(att_desc_dict[att_default])
         else:
             # program = random.choice(att_array)
             program_name = random.choice(list(att_dict.keys()))
             print(f'PROGRAM: {program_name}')
-            program = att_dict[program_name]
+            program = sample_program(att_desc_dict[program_name])
+        print_program(program)
 
 
         # override with test attack
@@ -876,13 +1058,14 @@ while True:
         # always run standard program on boot
         if first_run:
             print(f'first run after boot using default program: {ret_default}')
-            program = ret_dict[ret_default]
+            program = sample_program(ret_desc_dict[ret_default])
             # set first_run to False
             first_run = False
         else:
             program_name = random.choice(list(ret_dict.keys()))
             print(f'PROGRAM: {program_name}')
-            program = ret_dict[program_name]
+            program = sample_program(ret_desc_dict[program_name])
+        print_program(program)
 
 
         # override with test retreat
