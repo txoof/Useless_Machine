@@ -81,19 +81,36 @@ DUTY_MAX = 2.5 # 180 degrees
 RESOLUTION_MIN = 0.04 # smallest angle steps to take when moving
 RESOLUTION_MAX = 6 # largest angle steps to take when moving
 
-# Program step `speed` values are LITERAL degrees/second (the mean speed of
-# each eased segment in rotate_to_angle()). They are no longer the legacy
+# Program step `speed` values are LITERAL degrees/second, used as the MAXIMUM
+# (cap) speed for that segment by the whole-run trapezoidal planner in
+# plan_trajectory() -- the arm never exceeds it anywhere in the segment.
+# (Before the planner they were each segment's forced MEAN speed, with
+# smoothstep peaks of 1.5x that value, so the same numbers now move the arm
+# somewhat slower overall.) They are no longer the legacy
 # ~0-1 "degrees per loop iteration" values from the old fixed-step motion
 # system. This multiplier is applied uniformly to every step so overall
 # speed can be tuned with one constant change instead of editing every
 # program. 1.0 == use the authored deg/sec values as-is.
-# Deliberately reduced to 0.5 for the first hardware test of the new
-# literal-deg/sec speed data -- the fastest program's ~280 deg/sec cruise
-# speed may approach or exceed the real servo's physical slew rate, and
-# there's no position feedback to detect desync if it does. Raise back
-# toward 1.0 once confirmed the servo isn't struggling/lagging at these
-# new speeds.
-GLOBAL_SPEED_MULTIPLIER = 0.5
+# Hardware-verified: the whole-run trapezoidal planner above was confirmed
+# smooth on the real servo (no audible/visible phase jumps, the earlier
+# surge-brake-surge motion is gone), and 0.85 was tested directly on
+# hardware and confirmed as a good working speed -- this is no longer a
+# cautious first-test guess.
+GLOBAL_SPEED_MULTIPLIER = 0.85
+
+# Maximum servo acceleration/deceleration (deg/sec^2) for the whole-run
+# trapezoidal trajectory planner (plan_trajectory). TUNABLE.
+# Every speed change -- ramping up from rest, slowing to a lower-capped
+# segment (e.g. the final approach into a switch), and stopping at the end
+# of a run -- happens at exactly this constant rate.
+# Conservative first-hardware-test value: 500 deg/s^2 reaches a 200 deg/sec
+# cruise in 0.4s (over 40 deg) and the current 0.5x-multiplied cruise
+# speeds (~100-140 deg/sec) in 0.2-0.28s (over 10-20 deg), well within the
+# ~125 deg HOME_LOW..HOME_HIGH travel, while staying far below what a
+# hobby servo can physically follow (no-load ~0.1-0.2s/60deg). Lower =
+# gentler but more of each move is spent ramping; higher = snappier. Raise
+# only after hardware verification, like every other speed constant.
+MAX_ACCEL_DEG_PER_SEC2 = 500
 
 # max, min angle
 ANGLE_MIN = 0
@@ -171,18 +188,6 @@ def clamp_temp_safe(angle):
         angle = TEMP_SAFE_LOW
     return angle
 
-def ease_profile(t, a=0.0, b=0.0):
-    '''cubic Hermite position profile on [0, 1], t clamped to [0, 1].
-    `a`/`b` are the normalized start/end velocity: 0 means ease that end
-    to/from a full stop, 1 means the segment's own nominal deg/sec with no
-    easing at all, and a fractional value in between is used at a
-    flow-through waypoint to match a shared waypoint's blended velocity
-    when the two adjoining segments have different nominal speeds (see
-    main loop). Both 0 == smoothstep; both 1 == linear. Monotonic and
-    bounded by [0, 1] whenever a and b are each in [0, 1].'''
-    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
-    return (a + b - 2) * t * t * t + (3 - 2 * a - b) * t * t + a * t
-
 def move_direction(from_angle, to_angle):
     '''direction (+1/-1) of a move after safety clamping, 0 if negligible'''
     d = clamp_temp_safe(to_angle) - clamp_temp_safe(from_angle)
@@ -195,69 +200,179 @@ def is_move_step(step):
     return (not step[2] and step[0] is not None and step[1] is not None
             and step[1] * GLOBAL_SPEED_MULTIPLIER >= 0.0001)
 
-def rotate_to_angle(current_angle, dest_angle, attack, speed=100,
-                    ease_in=0.0, ease_out=0.0):
-    '''rotate from current_angle to dest_angle at speed, following a real
-    elapsed-time, eased (smoothstep) trajectory. Still a single blocking
-    call per move (the main loop itself is not made non-blocking until
-    Stage 4).
+def step_color(step):
+    '''color of a program step, BLACK if the step has no color field'''
+    try:
+        return step[3]
+    except IndexError:
+        return BLACK
+
+def show_color(c):
+    '''fill the NeoPixel strip with color c (logged; skipped in DRY_RUN)'''
+    print(f'color: {c}')
+    if not DRY_RUN:
+        pixels.fill(c)
+        pixels.write()
+
+def plan_trajectory(start_angle, steps):
+    '''plan ONE trapezoidal (constant-acceleration) velocity profile across a
+    whole run of consecutive, same-direction move steps -- the same
+    junction-speed technique CNC/3D-printer motion planners use.
+
+    The caller (main loop) guarantees `steps` is non-empty, every step is a
+    real move (is_move_step), every segment has non-negligible length, and
+    all segments move in the same direction. Pause steps and direction
+    reversals are run boundaries, so every run starts AND ends at rest.
+
+    Each step's authored deg/sec (x GLOBAL_SPEED_MULTIPLIER) is a hard speed
+    CAP for that segment -- not a forced average as with the old
+    per-segment smoothstep -- so a low final-approach value is a true
+    ceiling on how fast the arm can be moving anywhere in that last
+    segment, including where it touches the switch, and the profile then
+    decelerates to v=0 at the final waypoint.
+
+    Constant-acceleration phases only (acceleration steps between +A, 0 and
+    -A, i.e. infinite jerk at phase changes). This is a deliberate
+    simplification over a jerk-limited S-curve; velocity is continuous
+    everywhere and acceleration never reverses sign at a waypoint unless
+    the speed caps actually require it.
+
+    All waypoint angles are clamped with clamp_temp_safe() BEFORE planning,
+    so every planned position lies between two clamped waypoints (each
+    segment's position is monotonic between its clamped endpoints).
+
+    Returns a list of segments, each a tuple:
+        (start_angle, dest_angle, direction, length, v_start, v_peak,
+         t_accel, t_cruise, t_decel, d_accel, d_cruise, duration, color)
+    '''
+    a = MAX_ACCEL_DEG_PER_SEC2
+
+    # clamped waypoint geometry + per-segment caps
+    angles = [clamp_temp_safe(start_angle)]
+    caps = []
+    for s in steps:
+        angles.append(clamp_temp_safe(s[0]))
+        caps.append(s[1] * GLOBAL_SPEED_MULTIPLIER)
+    n = len(caps)
+    lengths = [abs(angles[k + 1] - angles[k]) for k in range(n)]
+
+    # junction speeds v[0..n]: rest at both ends of the run; each interior
+    # junction capped by the slower of its two adjoining segments
+    v = [0.0] * (n + 1)
+    for k in range(1, n):
+        v[k] = min(caps[k - 1], caps[k])
+
+    # forward pass: can't arrive faster than accelerating at A from the
+    # previous junction allows
+    for k in range(1, n + 1):
+        lim = (v[k - 1] * v[k - 1] + 2 * a * lengths[k - 1]) ** 0.5
+        if v[k] > lim:
+            v[k] = lim
+    # backward pass: can't be faster than what can still brake at A to the
+    # next junction's speed (this is what makes the final approach begin
+    # slowing down early enough to reach its cap, and then reach zero).
+    # Running backward after forward preserves the forward constraint.
+    for k in range(n - 1, -1, -1):
+        lim = (v[k + 1] * v[k + 1] + 2 * a * lengths[k]) ** 0.5
+        if v[k] > lim:
+            v[k] = lim
+    v[0] = 0.0
+    v[n] = 0.0
+
+    segments = []
+    for k in range(n):
+        L = lengths[k]
+        vs = v[k]
+        ve = v[k + 1]
+        # highest speed reachable inside this segment given entry/exit
+        # speeds, capped by the segment's authored speed
+        vp = ((2 * a * L + vs * vs + ve * ve) / 2) ** 0.5
+        if vp > caps[k]:
+            vp = caps[k]
+        # float-safety: never let the peak fall below either end speed
+        if vp < vs:
+            vp = vs
+        if vp < ve:
+            vp = ve
+        t1 = (vp - vs) / a
+        t3 = (vp - ve) / a
+        d1 = (vp * vp - vs * vs) / (2 * a)
+        d3 = (vp * vp - ve * ve) / (2 * a)
+        d2 = L - d1 - d3
+        if d2 < 0.0:
+            d2 = 0.0
+        t2 = d2 / vp
+        direction = 1 if angles[k + 1] > angles[k] else -1
+        segments.append((angles[k], angles[k + 1], direction, L, vs, vp,
+                         t1, t2, t3, d1, d2, t1 + t2 + t3,
+                         step_color(steps[k])))
+    return segments
+
+def segment_position(seg, tau):
+    '''angle along a planned segment `tau` seconds after entering it'''
+    (start, dest, direction, L, vs, vp, t1, t2, t3, d1, d2, dur, _) = seg
+    a = MAX_ACCEL_DEG_PER_SEC2
+    if tau <= 0.0:
+        s = 0.0
+    elif tau < t1:
+        s = vs * tau + 0.5 * a * tau * tau
+    elif tau < t1 + t2:
+        s = d1 + vp * (tau - t1)
+    elif tau < dur:
+        u = tau - t1 - t2
+        s = d1 + d2 + vp * u - 0.5 * a * u * u
+    else:
+        return dest
+    if s > L:
+        s = L
+    if s < 0.0:
+        s = 0.0
+    return start + direction * s
+
+def run_trajectory(current_angle, segments, attack):
+    '''execute a planned multi-waypoint run, sampling the profile against
+    real elapsed time once per loop iteration. Polls the limit/direction
+    switches before EVERY servo write and aborts the whole run immediately
+    on a relevant change, exactly like the old per-segment rotate_to_angle.
 
     Args:
-        current_angle (real): angle between SERVO_MIN and SERVO_MAX
-        dest_angle (real): angle between SERVO_MIN and SERVO_MAX
+        current_angle (real): angle the arm is at when the run starts
+        segments (list): output of plan_trajectory()
         attack (bool): True - arm moves out (ccw), False - arm moves in (cw)
-        speed (real): literal degrees/second (mean speed of the eased
-                      segment), scaled by GLOBAL_SPEED_MULTIPLIER
-        ease_in, ease_out (real, [0, 1]): normalized start/end velocity
-                      passed straight through to ease_profile -- 0 eases
-                      fully to/from a stop, 1 is no easing at this
-                      segment's own nominal speed, and a fractional value
-                      matches a shared waypoint's blended velocity at a
-                      flow-through boundary (see main loop)
+
+    Returns:
+        (current_angle, break_out): the last angle actually commanded
+        (clamped) and whether the run was aborted by a switch change
     '''
     def check_angle(angle):
         '''clamp angle to the Stage 3 TEMPORARY safety range (see
-        TEMP_SAFE_LOW/TEMP_SAFE_HIGH constants) rather than the real
-        HOME_LOW/HOME_HIGH, for initial hardware verification'''
+        TEMP_SAFE_LOW/TEMP_SAFE_HIGH constants)'''
         return clamp_temp_safe(angle)
 
-    # set the direction multiplier (positive is attack, negative retreat)
-    direction = 1 if current_angle < dest_angle else -1
+    # all segments in a run share one direction (run boundary otherwise)
+    direction = segments[0][2]
+    total = 0.0
+    for seg in segments:
+        total += seg[11]
 
     break_out = False
-
     breakout_msg = None
 
-    # clamp both ends of the interpolation basis to the Stage 3 safety
-    # band -- clamping only dest_angle (and relying on the per-step output
-    # clamp below) would let the eased curve's math be built from an
-    # unclamped start, so early-t steps could compute outside the intended
-    # band even though the final write happens to get clamped. Since
-    # ease_profile is monotonic and bounded by its two endpoints,
-    # clamping both start_angle and dest_angle here guarantees the whole
-    # curve stays within [TEMP_SAFE_LOW, TEMP_SAFE_HIGH].
-    start_angle = check_angle(current_angle)
-    dest_angle = check_angle(dest_angle)
-    distance = abs(dest_angle - start_angle)
-    deg_per_sec = speed * GLOBAL_SPEED_MULTIPLIER
+    print(f'TRAJECTORY: {len(segments)} segment(s), {total:.3f}s, '
+          f'accel {MAX_ACCEL_DEG_PER_SEC2} deg/s^2')
+    for seg in segments:
+        print(f'  -> {seg[1]}; v_in {seg[4]:.1f} peak {seg[5]:.1f} '
+              f'deg/sec; {seg[11]:.3f}s')
 
-    # guard against a zero/near-zero distance move or a degenerate
-    # speed/deg_per_sec (which would divide by ~0) -- just no-op
-    if distance < 0.01 or deg_per_sec < 0.0001:
-        print(f'ROTATE to {dest_angle}; negligible distance/speed, no-op')
-        return check_angle(current_angle), break_out
-
-    duration = distance / deg_per_sec
-
-    print(f'ROTATE to {dest_angle}; speed: {speed}; deg/sec: {deg_per_sec}; '
-          f'duration: {duration:.3f}s; ease_in: {ease_in}; ease_out: {ease_out}')
+    seg_idx = 0
+    seg_t0 = 0.0  # run-relative time at which segments[seg_idx] begins
+    show_color(segments[0][12])
 
     start_time = time.monotonic()
 
     while True:
         limit_switch.update()
         direction_switch.update()
-        # print(f'direction: {direction}\nattack: {attack}\ndirection_switch: {direction_switch.value}\n')
 
         if direction == 1 and attack == True and direction_switch.value == True:
             break_out = True
@@ -271,27 +386,30 @@ def rotate_to_angle(current_angle, dest_angle, attack, speed=100,
             break_out = True
             breakout_msg = 'bottom limit siwtch hit'
 
-
         if break_out:
             print(f'{breakout_msg}')
             break
 
+        elapsed = time.monotonic() - start_time
+
+        # advance to the segment containing `elapsed` (time is monotonic,
+        # so the index only ever moves forward)
+        while (seg_idx < len(segments) - 1
+               and elapsed >= seg_t0 + segments[seg_idx][11]):
+            seg_t0 += segments[seg_idx][11]
+            seg_idx += 1
+            show_color(segments[seg_idx][12])
+
+        current_angle = check_angle(
+            segment_position(segments[seg_idx], elapsed - seg_t0))
+
+        if DRY_RUN:
+            print(f'  t={elapsed:.3f} seg={seg_idx} angle={current_angle:.2f}')
         else:
-            elapsed = time.monotonic() - start_time
-            t = min(elapsed / duration, 1.0)
-            eased = ease_profile(t, ease_in, ease_out)
-            current_angle = start_angle + (dest_angle - start_angle) * eased
+            servo.duty_cycle = angle_to_duty(current_angle)
 
-            # if over-run in positive or negative, set to max or min as appropriate
-            current_angle = check_angle(current_angle)
-            if DRY_RUN:
-                # full eased curve for inspection, one line per step
-                print(f'  t={t:.3f} eased={eased:.3f} angle={current_angle:.2f}')
-            else:
-                servo.duty_cycle = angle_to_duty(current_angle)
-
-            if t >= 1.0:
-                break
+        if elapsed >= total:
+            break
 
     current_angle = check_angle(current_angle)
     print('')
@@ -369,8 +487,8 @@ STATE_SHUTDOWN = 'SHUTDOWN'
 # Attack/Retreat routines
 # Format: [(angle, speed, pause, color), ()]
 # angle(real: 0-180),
-# speed(real): LITERAL degrees/second (mean speed of the eased segment),
-#              scaled globally by GLOBAL_SPEED_MULTIPLIER. Cruise segments
+# speed(real): LITERAL degrees/second, the MAXIMUM speed for the segment
+#              (see plan_trajectory), scaled by GLOBAL_SPEED_MULTIPLIER. Cruise segments
 #              ~150-280 deg/sec; final approach into a switch ~40-80.
 # sec. pause(real)
 # color(3-tuple of int)
@@ -604,66 +722,54 @@ while True:
                         program=program, attack=attacking)
         program_slice = program[program_index:]
 
-        # direction of the previous move step (0 after a pause/no-op), used
-        # so consecutive same-direction waypoints blend instead of each
-        # easing to a full stop
-        prev_dir = 0
-
-        # entry velocity factor (ease_profile's `a`) for the next move
-        # step's ease-in, carried forward from the previous step's
-        # flow-through velocity-matching below -- 0.0 (ease fully from a
-        # stop) unless overridden by a flow-through waypoint
-        next_ease_in = 0.0
-
-        for step_num, i in enumerate(program_slice):
+        # Walk the program. Pause steps run as before. Each maximal stretch
+        # of consecutive same-direction move steps is planned as ONE
+        # trapezoidal trajectory (plan_trajectory) that starts and ends at
+        # rest -- so pause steps and direction reversals are still real
+        # full stops, exactly as before -- and executed by run_trajectory,
+        # which can abort the whole run on a switch change.
+        n_steps = len(program_slice)
+        step_num = 0
+        break_out = False
+        while step_num < n_steps:
             # reset shutdown_timer while loop is running
             # shutdown_timer = time.monotonic()
+            i = program_slice[step_num]
 
-            try:
-                color = i[3]
-            except IndexError:
-                color = BLACK
-            print(f'color: {color}')
-            if not DRY_RUN:
-                pixels.fill(color)
-                pixels.write()
             # check if this program step is a pause step
             if i[2]:
+                color = step_color(i)
+                show_color(color)
                 break_out = pause(i[2])
-                prev_dir = 0
-                next_ease_in = 0.0
+                step_num += 1
+            elif (not is_move_step(i)
+                    or move_direction(current_angle, i[0]) == 0):
+                # degenerate move (negligible distance/speed after
+                # clamping): no-op, same as the old rotate_to_angle guard.
+                # It also forces a stop on both sides, as before, since it
+                # is never folded into a run.
+                color = step_color(i)
+                show_color(color)
+                print(f'MOVE to {i[0]}; negligible distance/speed, no-op')
+                current_angle = clamp_temp_safe(current_angle)
+                step_num += 1
             else:
-                this_dir = move_direction(current_angle, i[0])
-                if prev_dir == 0 or prev_dir != this_dir:
-                    ease_in = 0.0
-                else:
-                    ease_in = next_ease_in
-                ease_out = 0.0
-                next_ease_in = 0.0
-                if step_num + 1 < len(program_slice):
-                    nxt = program_slice[step_num + 1]
-                    if (this_dir != 0 and is_move_step(i) and is_move_step(nxt)
-                            and move_direction(i[0], nxt[0]) == this_dir):
-                        # flow-through waypoint: the arm doesn't stop, but
-                        # consecutive segments can still have different
-                        # nominal speeds, so match both segments to the
-                        # slower one's velocity at the shared waypoint
-                        # rather than letting each keep its own speed
-                        # (which would still jerk even without a full
-                        # stop). v/speed_X stays in [0, 1] since
-                        # v == min(speed_this, speed_next).
-                        speed_this = i[1]
-                        speed_next = nxt[1]
-                        v = min(speed_this, speed_next)
-                        ease_out = v / speed_this
-                        next_ease_in = v / speed_next
-                current_angle, break_out = rotate_to_angle(current_angle=current_angle,
-                                           dest_angle=i[0],
-                                           attack=attacking,
-                                           speed=i[1],
-                                           ease_in=ease_in,
-                                           ease_out=ease_out)
-                prev_dir = this_dir
+                run_dir = move_direction(current_angle, i[0])
+                run = [i]
+                last_angle = i[0]
+                j = step_num + 1
+                while (j < n_steps and is_move_step(program_slice[j])
+                       and move_direction(last_angle, program_slice[j][0])
+                       == run_dir):
+                    run.append(program_slice[j])
+                    last_angle = program_slice[j][0]
+                    j += 1
+                segments = plan_trajectory(current_angle, run)
+                color = segments[-1][12]
+                current_angle, break_out = run_trajectory(current_angle,
+                                                          segments,
+                                                          attacking)
+                step_num = j
 
             if break_out:
                 print('breaking out of attack/retreat program')
