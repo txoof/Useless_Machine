@@ -72,6 +72,13 @@ NAVY = (0, 0, 128)
 PURPLE = (180, 0, 255)
 BLACK = (0, 0, 0)
 
+# Stage 5: pixel color fade engine. TUNABLE -- seconds for the displayed
+# color to (essentially) catch up to a new target after a program
+# step/segment change or a parked black-out. Short enough to read as a
+# quick, deliberate fade rather than a slow crossfade, but long enough that
+# color changes no longer look like an instant hard cut.
+FADE_TIME = 0.2
+
 
 # min and max duty cycle for PWM servo 0.5==0 degrees; 2.5==180 degrees
 DUTY_MIN = 0.5 # 0 degrees
@@ -207,12 +214,39 @@ def step_color(step):
     except IndexError:
         return BLACK
 
-def show_color(c):
-    '''fill the NeoPixel strip with color c (logged; skipped in DRY_RUN)'''
-    print(f'color: {c}')
+def set_target_color(c):
+    '''set the color the fade engine eases current_display_color toward
+    (logged only when the target actually changes, to avoid per-tick spam)'''
+    global target_color, logged_target_color
+    target_color = c
+    if c != logged_target_color:
+        print(f'color target: {c}')
+        logged_target_color = c
+
+def step_pixel_fade():
+    '''ease current_display_color a bit closer to target_color, based on
+    real elapsed time since the last call (same time-based approach as the
+    servo trajectory sampling, not a fixed per-frame step), and write the
+    result to the strip (skipped in DRY_RUN, matching the existing pattern).
+    Call this every tick anywhere a run loop polls/samples -- run_trajectory,
+    pause, and the main loop -- so fades stay smooth regardless of which
+    loop currently has control.'''
+    global current_display_color, last_pixel_time
+    now = time.monotonic()
+    dt = 0.0 if last_pixel_time is None else now - last_pixel_time
+    last_pixel_time = now
+
+    frac = min(dt / FADE_TIME, 1.0) if FADE_TIME > 0 else 1.0
+    r, g, b = current_display_color
+    tr, tg, tb = target_color
+    r += (tr - r) * frac
+    g += (tg - g) * frac
+    b += (tb - b) * frac
+    current_display_color = (r, g, b)
+
     if not DRY_RUN:
-        pixels.fill(c)
-        pixels.write()
+        pixels.fill((int(round(r)), int(round(g)), int(round(b))))
+        pixels.show()
 
 def plan_trajectory(start_angle, steps):
     '''plan ONE trapezoidal (constant-acceleration) velocity profile across a
@@ -366,7 +400,7 @@ def run_trajectory(current_angle, segments, attack):
 
     seg_idx = 0
     seg_t0 = 0.0  # run-relative time at which segments[seg_idx] begins
-    show_color(segments[0][12])
+    set_target_color(segments[0][12])
 
     start_time = time.monotonic()
 
@@ -404,7 +438,12 @@ def run_trajectory(current_angle, segments, attack):
                and elapsed >= seg_t0 + segments[seg_idx][11]):
             seg_t0 += segments[seg_idx][11]
             seg_idx += 1
-            show_color(segments[seg_idx][12])
+            set_target_color(segments[seg_idx][12])
+
+        # ease the displayed pixel color toward the current target every
+        # tick, sampled against real elapsed time just like the servo
+        # position below, instead of jumping straight to it
+        step_pixel_fade()
 
         current_angle = check_angle(
             segment_position(segments[seg_idx], elapsed - seg_t0))
@@ -444,6 +483,7 @@ def pause(s, attack):
     while time.monotonic() - t < s:
         limit_switch.update()
         direction_switch.update()
+        step_pixel_fade()
 
         if direction_switch.value == attack:
             # attack and switch True, or retreat and switch False
@@ -626,6 +666,15 @@ first_run = True
 current_angle = HOME_LOW + 1
 
 color = BLACK
+
+# Stage 5 pixel fade engine state: what's actually shown right now vs. what
+# the current program step/segment (or parked idle) wants shown, and the
+# bookkeeping step_pixel_fade() needs to interpolate between them over time.
+current_display_color = BLACK
+target_color = BLACK
+last_pixel_time = None
+logged_target_color = None
+
 seed = int.from_bytes(urandom(4), 'big')
 ##### /GLOBALS #####
 
@@ -668,10 +717,14 @@ while True:
             state = STATE_IDLE
     else:
         if parked_changed:
-            print('parked: setting pixels to BLACK')
-        if not DRY_RUN:
-            pixels.fill(BLACK)
-            pixels.show()
+            print('parked: easing pixels to BLACK')
+        set_target_color(BLACK)
+
+    # ease the displayed pixel color toward whatever the current target is
+    # (set above when parked, or by the attack/retreat program below) --
+    # unconditional so fades keep progressing on every main-loop tick too,
+    # not just while a trajectory/pause is actively running
+    step_pixel_fade()
 
     if parked and timedout and state != STATE_SHUTDOWN:
         print('sending shutdown pulse')
@@ -754,7 +807,7 @@ while True:
             # check if this program step is a pause step
             if i[2]:
                 color = step_color(i)
-                show_color(color)
+                set_target_color(color)
                 break_out = pause(i[2], attacking)
                 step_num += 1
             elif (not is_move_step(i)
@@ -764,7 +817,7 @@ while True:
                 # It also forces a stop on both sides, as before, since it
                 # is never folded into a run.
                 color = step_color(i)
-                show_color(color)
+                set_target_color(color)
                 print(f'MOVE to {i[0]}; negligible distance/speed, no-op')
                 current_angle = clamp_temp_safe(current_angle)
                 step_num += 1
