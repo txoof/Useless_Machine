@@ -816,18 +816,10 @@ att_ever_slower = [(90, 180, None, RED),
                    (HOME_HIGH, 40, None, PINK)]
 
 att_array = [att_standard, att_peek_a_boo, att_hurry_wait, att_ever_slower]
-att_dict = {'A.Standard': att_standard,
-            'A.Peek A Boo': att_peek_a_boo,
-            'A.Hurry Up and Wait': att_hurry_wait,
-            'A.Ever Slower': att_ever_slower}
 
-# Stage 9: NEW attack patterns, on probation. Deliberately NOT in att_dict /
-# att_array, so random.choice never picks them. They are built and
-# validated at boot exactly like the programs above (see att_test_desc_dict
-# below) and can only be run by setting att_test to one of the names in
-# att_test_dict, e.g.  att_test = 'A.Fake Out'
-# Once each is hardware-verified, move its entry into att_dict to put it in
-# the normal random rotation.
+# Stage 9: hardware-verified attack patterns, now in att_dict below and so
+# in normal random rotation. They are built and validated at boot the same
+# way as the rest of att_dict (see att_desc_dict below).
 
 # fake-out: lunge partway, genuinely reverse (the planner stops at the
 # reversal, so it reads as a feint), brief beat, then commit to the switch.
@@ -851,8 +843,14 @@ att_stalk_pounce = [(70, 60, None, NAVY),
                     (HOME_HIGH - 10, 280, None, RED),
                     (HOME_HIGH, 80, None, RED)]
 
-att_test_dict = {'A.Fake Out': att_fake_out,
-                 'A.Stalk and Pounce': att_stalk_pounce}
+att_dict = {'A.Standard': att_standard,
+            'A.Peek A Boo': att_peek_a_boo,
+            'A.Hurry Up and Wait': att_hurry_wait,
+            'A.Ever Slower': att_ever_slower,
+            'A.Fake Out': att_fake_out,
+            'A.Stalk and Pounce': att_stalk_pounce}
+
+att_test_dict = {}
 
 
 ret_standard = [(150, 220, None, BLUE),
@@ -926,8 +924,9 @@ ret_fault = [(HOME_LOW, 60, None, YELLOW),
 # deliberately NOT here -- the safety path stays fixed and deterministic.
 att_desc_dict = {}
 ret_desc_dict = {}
-# Stage 9: descriptors for the on-probation attacks (att_test_dict). Same
+# Stage 9: descriptors for any on-probation attacks (att_test_dict). Same
 # build/validate pipeline, kept separate so they stay out of random rotation.
+# Currently empty -- all Stage 9 patterns have graduated into att_dict.
 att_test_desc_dict = {}
 try:
     for _name, _prog in att_dict.items():
@@ -956,9 +955,9 @@ ret_default = 'R.Standard'
 # set to `None` for random choice
 # att_test may also be a program NAME (string) from att_dict or
 # att_test_dict; a freshly jittered program is then sampled from its
-# descriptor on every attack. To hardware-test the Stage 9 attacks:
+# descriptor on every attack. att_test_dict is currently empty (no attacks
+# on probation); use a name from att_dict, e.g.
 #   att_test = 'A.Fake Out'
-#   att_test = 'A.Stalk and Pounce'
 att_test = None
 ret_test = None
 
