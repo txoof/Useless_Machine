@@ -990,6 +990,13 @@ fault_retreat_pending = False
 
 first_run = True
 
+# program being (or last) run. Defined up front so nothing can ever read it
+# before assignment -- e.g. booting with the direction switch already in the
+# retreat position makes a RETREAT the very first dispatch, before any attack
+# has assigned a program, which used to crash with NameError while the relay
+# was latched on.
+program = None
+
 # set initial angle
 current_angle = HOME_LOW + 1
 
@@ -1111,7 +1118,7 @@ while True:
         msg = '**********RETREAT!**********'
         state = STATE_RETREAT
 
-        if not program[-1] == SOFT_LANDING:
+        if program is not None and not program[-1] == SOFT_LANDING:
             program.append(SOFT_LANDING)
         # always run standard program on boot
         if first_run:
