@@ -235,6 +235,17 @@ def send_shutdown_pulse():
     time.sleep(1)
     relay_pin.value = False
 
+def validate_test_override(var_name, value, *desc_dicts):
+    '''Stage 9: shared boot-time validation for att_test/ret_test when set to
+    a program name (string) rather than a raw program list -- checks the
+    name exists in at least one of the given descriptor dicts, and releases
+    the relay via send_shutdown_pulse() before failing if not. A typo here
+    would otherwise crash at the first attack/retreat with the relay latched
+    on, so this runs at boot instead.'''
+    if isinstance(value, str) and not any(value in d for d in desc_dicts):
+        send_shutdown_pulse()
+        raise ValueError(f'{var_name}: unknown program name "{value}"')
+
 def map_range(a, b, s):
     '''Map range (min a, max a) to range (min b, max b) for value s
     '''
@@ -941,15 +952,16 @@ ret_default = 'R.Standard'
 # descriptor on every attack. att_test_dict is currently empty (no attacks
 # on probation); use a name from att_dict, e.g.
 #   att_test = 'A.Fake Out'
+# ret_test may likewise be a program NAME (string) from ret_dict; a freshly
+# jittered program is then sampled from its descriptor on every retreat, e.g.
+#   ret_test = 'R.Aggressive'
 att_test = None
 ret_test = None
 
-if isinstance(att_test, str) and not (att_test in att_desc_dict
-                                      or att_test in att_test_desc_dict):
-    # a typo here would otherwise crash at the first attack with the relay
-    # latched on -- fail at boot and release the relay instead
-    send_shutdown_pulse()
-    raise ValueError(f'att_test: unknown program name "{att_test}"')
+# a bad name here is caught at boot (relay released via send_shutdown_pulse)
+# instead of crashing at the first attack/retreat with the relay latched on
+validate_test_override('att_test', att_test, att_desc_dict, att_test_desc_dict)
+validate_test_override('ret_test', ret_test, ret_desc_dict)
 
 # last state of limit switch
 limit_switch_last = None
@@ -1111,8 +1123,13 @@ while True:
 
         # override with test retreat
         if ret_test:
-            print('using test attack program')
-            program = ret_test
+            print('using test retreat program')
+            if isinstance(ret_test, str):
+                print(f'TEST PROGRAM: {ret_test}')
+                program = sample_program(ret_desc_dict[ret_test])
+                print_program(program)
+            else:
+                program = ret_test
 
         # every retreat must end with SOFT_LANDING. Checked on the program
         # actually selected for THIS run (after the ret_test override), and
