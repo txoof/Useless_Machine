@@ -255,6 +255,15 @@ def find_index(current_angle, program, attack=True):
 
 
 
+##### STATES #####
+# explicit machine states - the main loop dispatches on a single `state`
+# variable holding one of these instead of a pile of booleans
+STATE_IDLE = 'IDLE'
+STATE_ATTACK = 'ATTACK'
+STATE_RETREAT = 'RETREAT'
+STATE_SHUTDOWN = 'SHUTDOWN'
+##### /STATES #####
+
 ##### GLOBALS  #####
 # Attack/Retreat routines
 # Format: [(angle, speed, pause, color), ()]
@@ -370,24 +379,19 @@ ret_test = None
 limit_switch_last = None
 # last state of direction switch
 direction_switch_last = None
-# last state of parked flag (for transition logging only)
-is_parked_last = None
+# last value of parked (for transition logging only)
+parked_last = None
 
 # global timer
 timer = time.monotonic()
 
 # shutdown timer
 shutdown_timer = time.monotonic()
-# shutdown state
-is_shutdown = False
-# arm is parked
-is_parked = True
-# timeout time expired
-is_timedout = False
+
+# current machine state - arm starts parked and idle
+state = STATE_IDLE
 
 first_run = True
-
-attack = None
 
 # set initial angle
 current_angle = HOME_LOW + 1
@@ -403,43 +407,47 @@ time.sleep(.1)
 
 while True:
     if heart_beat(1.5):
-        if not is_shutdown:
+        if state != STATE_SHUTDOWN:
             print(f'time to shutdown: {time.monotonic() - shutdown_timer - SHUTDOWN_TIMEOUT}')
-        if is_shutdown:
+        if state == STATE_SHUTDOWN:
             print('idle: relay off')
     limit_switch.update()
     direction_switch.update()
 
-    is_parked = True if limit_switch.value and direction_switch.value else False
-    is_timedout = True if time.monotonic() - shutdown_timer >= SHUTDOWN_TIMEOUT else False
+    parked = True if limit_switch.value and direction_switch.value else False
+    timedout = True if time.monotonic() - shutdown_timer >= SHUTDOWN_TIMEOUT else False
 
-    if is_parked != is_parked_last:
-        print(f'parked state transition: {is_parked}')
-        is_parked_last = is_parked
+    parked_changed = parked != parked_last
 
-    if is_parked == False:
+    if parked_changed:
+        print(f'parked state transition: {parked}')
+        parked_last = parked
+
+    if parked == False:
         # reset the shutdown timer
         # shutdown_timer = time.monotonic()
-        # reset the timout and shutdown bools
-        is_timedout = False
-        is_shutdown = False
+        # leave the shutdown state if the arm is no longer parked
+        timedout = False
+        if state == STATE_SHUTDOWN:
+            state = STATE_IDLE
     else:
-        print('parked: setting pixels to BLACK')
+        if parked_changed:
+            print('parked: setting pixels to BLACK')
         if not DRY_RUN:
             pixels.fill(BLACK)
             pixels.show()
 
-    if is_parked and is_timedout and not is_shutdown:
+    if parked and timedout and state != STATE_SHUTDOWN:
         print('sending shutdown pulse')
         relay_pin.value = True
         time.sleep(1)
         relay_pin.value = False
-        is_shutdown = True
+        state = STATE_SHUTDOWN
 
     if direction_switch.value == False:
         seed = int.from_bytes(urandom(4), 'big')
         msg = '**********ATTACK!**********'
-        attack = True
+        state = STATE_ATTACK
 
         # always run standard program on first run
         if first_run:
@@ -459,7 +467,7 @@ while True:
     elif direction_switch.value == True and limit_switch.value == False:
         seed = int.from_bytes(urandom(4), 'big')
         msg = '**********RETREAT!**********'
-        attack = False
+        state = STATE_RETREAT
 
         if not program[-1] == SOFT_LANDING:
             program.append(SOFT_LANDING)
@@ -481,13 +489,16 @@ while True:
             program = ret_test
     else:
         msg = 'none'
-        attack = None
+        if state != STATE_SHUTDOWN:
+            state = STATE_IDLE
 
-    if attack is not None:
+    if state in (STATE_ATTACK, STATE_RETREAT):
         print(msg)
 
+        attacking = state == STATE_ATTACK
+
         program_index = find_index(current_angle=current_angle,
-                        program=program, attack=attack)
+                        program=program, attack=attacking)
         program_slice = program[program_index:]
 
         for i in program_slice:
@@ -508,7 +519,7 @@ while True:
             else:
                 current_angle, break_out = rotate_to_angle(current_angle=current_angle,
                                            dest_angle=i[0],
-                                           attack=attack,
+                                           attack=attacking,
                                            speed=i[1])
 
             if break_out:
