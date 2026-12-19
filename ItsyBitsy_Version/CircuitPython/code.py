@@ -839,14 +839,6 @@ att_fake_out = [(130, 220, None, RED),
                 (HOME_HIGH - 12, 250, None, RED),
                 (HOME_HIGH, 70, None, RED)]
 
-# hesitation: normal-speed approach that stops dead mid-swing for a long,
-# suspenseful hold (longer than Hurry Up and Wait's, and mid-travel rather
-# than near the switch), then slowly finishes the job.
-att_hesitation = [(110, 200, None, YELLOW),
-                  (None, None, 4.5, PURPLE),
-                  (HOME_HIGH - 15, 120, None, YELLOW),
-                  (HOME_HIGH, 60, None, ORANGE)]
-
 # multi-stage: slow, creeping graduated advances with short holds, then a
 # fast decisive lunge that still drops to a normal final-approach cap for
 # the last 10 degrees into the switch.
@@ -860,7 +852,6 @@ att_stalk_pounce = [(70, 60, None, NAVY),
                     (HOME_HIGH, 80, None, RED)]
 
 att_test_dict = {'A.Fake Out': att_fake_out,
-                 'A.Hesitation': att_hesitation,
                  'A.Stalk and Pounce': att_stalk_pounce}
 
 
@@ -967,7 +958,6 @@ ret_default = 'R.Standard'
 # att_test_dict; a freshly jittered program is then sampled from its
 # descriptor on every attack. To hardware-test the Stage 9 attacks:
 #   att_test = 'A.Fake Out'
-#   att_test = 'A.Hesitation'
 #   att_test = 'A.Stalk and Pounce'
 att_test = None
 ret_test = None
