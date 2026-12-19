@@ -374,14 +374,20 @@ def run_trajectory(current_angle, segments, attack):
         limit_switch.update()
         direction_switch.update()
 
-        if direction == 1 and attack == True and direction_switch.value == True:
+        # Stage 4: the direction switch aborts based on the PROGRAM's intent
+        # (attack vs retreat), regardless of which way the arm is physically
+        # moving -- attack programs contain downward runs (peek-a-boo dips)
+        # and retreat programs contain upward runs (just-checking), and a
+        # user flip during those must be caught immediately too.
+        if attack == True and direction_switch.value == True:
             break_out = True
             breakout_msg = 'direction switch changed to "True" '
 
-        if direction == -1 and attack == False and direction_switch.value == False:
+        if attack == False and direction_switch.value == False:
             break_out = True
             breakout_msg = 'direction switch changed to "False"'
 
+        # the bottom limit switch can only be newly hit while moving down
         if direction == -1 and limit_switch.value == True:
             break_out = True
             breakout_msg = 'bottom limit siwtch hit'
@@ -415,21 +421,22 @@ def run_trajectory(current_angle, segments, attack):
     print('')
     return current_angle, break_out
 
-def pause(s):
-    '''pause for s seconds using monotonic timer (non blocking)
-    change in direction_switch will break out of pause
+def pause(s, attack):
+    '''pause for s seconds using monotonic timer, polling switches every tick.
+    Breaks out as soon as the direction switch disagrees with the running
+    program (True during an attack, False during a retreat) -- the same
+    intent rule run_trajectory uses. (Comparing against the switch value
+    captured at pause START would miss a flip that happened during the
+    preceding move and leave the full pause to run out.)
 
     Args:
         s(real): seconds to pause
+        attack(bool): True if the running program is an attack
 
     Returns:
         bool: true if pause was interrupted by a switch state change
     '''
     t = time.monotonic()
-    limit_switch.update()
-    direction_switch.update()
-
-    direction_switch_current = direction_switch.value
     break_out = False
     breakout_msg = None
 
@@ -438,7 +445,8 @@ def pause(s):
         limit_switch.update()
         direction_switch.update()
 
-        if direction_switch.value != direction_switch_current:
+        if direction_switch.value == attack:
+            # attack and switch True, or retreat and switch False
             breakout_msg = 'user changed switch, pause canceled'
             break_out = True
 
@@ -643,6 +651,13 @@ while True:
     if parked_changed:
         print(f'parked state transition: {parked}')
         parked_last = parked
+        if parked:
+            # Stage 4: always give a full SHUTDOWN_TIMEOUT after the arm
+            # parks. Previously the timer was only reset when a run was
+            # aborted, so a run that completed normally (or a long unparked
+            # idle) left it stale and the relay could fire almost at once.
+            shutdown_timer = time.monotonic()
+        timedout = False
 
     if parked == False:
         # reset the shutdown timer
@@ -740,7 +755,7 @@ while True:
             if i[2]:
                 color = step_color(i)
                 show_color(color)
-                break_out = pause(i[2])
+                break_out = pause(i[2], attacking)
                 step_num += 1
             elif (not is_move_step(i)
                     or move_direction(current_angle, i[0]) == 0):
