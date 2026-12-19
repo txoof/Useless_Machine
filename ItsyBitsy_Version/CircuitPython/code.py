@@ -19,7 +19,7 @@ from adafruit_debouncer import Debouncer
 DRY_RUN = False
 
 # shutoff timeout (seconds)
-SHUTDOWN_TIMEOUT = 30
+SHUTDOWN_TIMEOUT = 20
 
 # endstop positions for arm - determine these through trial and error
 HOME_LOW = 43
@@ -427,7 +427,7 @@ def segment_position(seg, tau):
         s = 0.0
     return start + direction * s
 
-def run_trajectory(current_angle, segments, attack):
+def run_trajectory(current_angle, segments, attack, fault_retreat=False):
     '''execute a planned multi-waypoint run, sampling the profile against
     real elapsed time once per loop iteration. Polls the limit/direction
     switches before EVERY servo write and aborts the whole run immediately
@@ -437,10 +437,17 @@ def run_trajectory(current_angle, segments, attack):
         current_angle (real): angle the arm is at when the run starts
         segments (list): output of plan_trajectory()
         attack (bool): True - arm moves out (ccw), False - arm moves in (cw)
+        fault_retreat (bool): True while running the Stage 7 fault retreat.
+            The direction switch is deliberately NOT allowed to abort it
+            (it is still in the attack position, which would otherwise
+            cancel a retreat on the first tick); the limit switch still
+            ends it as normal.
 
     Returns:
-        (current_angle, break_out): the last angle actually commanded
-        (clamped) and whether the run was aborted by a switch change
+        (current_angle, break_out, limit_hit): the last angle actually
+        commanded (clamped), whether the run was aborted by a switch
+        change, and whether that abort was caused by the bottom limit
+        switch (as opposed to the direction switch)
     '''
     def check_angle(angle):
         '''clamp angle to the Stage 3 TEMPORARY safety range (see
@@ -455,6 +462,7 @@ def run_trajectory(current_angle, segments, attack):
 
     break_out = False
     breakout_msg = None
+    limit_hit = False
 
     print(f'TRAJECTORY: {len(segments)} segment(s), {total:.3f}s, '
           f'accel {MAX_ACCEL_DEG_PER_SEC2} deg/s^2')
@@ -481,13 +489,15 @@ def run_trajectory(current_angle, segments, attack):
             break_out = True
             breakout_msg = 'direction switch changed to "True" '
 
-        if attack == False and direction_switch.value == False:
+        if (attack == False and not fault_retreat
+                and direction_switch.value == False):
             break_out = True
             breakout_msg = 'direction switch changed to "False"'
 
         # the bottom limit switch can only be newly hit while moving down
         if direction == -1 and limit_switch.value == True:
             break_out = True
+            limit_hit = True
             breakout_msg = 'bottom limit siwtch hit'
 
         if break_out:
@@ -522,9 +532,9 @@ def run_trajectory(current_angle, segments, attack):
 
     current_angle = check_angle(current_angle)
     print('')
-    return current_angle, break_out
+    return current_angle, break_out, limit_hit
 
-def pause(s, attack):
+def pause(s, attack, fault_retreat=False):
     '''pause for s seconds using monotonic timer, polling switches every tick.
     Breaks out as soon as the direction switch disagrees with the running
     program (True during an attack, False during a retreat) -- the same
@@ -535,6 +545,8 @@ def pause(s, attack):
     Args:
         s(real): seconds to pause
         attack(bool): True if the running program is an attack
+        fault_retreat(bool): True during the Stage 7 fault retreat -- the
+            direction switch does not cancel the pause (see run_trajectory)
 
     Returns:
         bool: true if pause was interrupted by a switch state change
@@ -549,7 +561,7 @@ def pause(s, attack):
         direction_switch.update()
         step_pixel_fade()
 
-        if direction_switch.value == attack:
+        if not fault_retreat and direction_switch.value == attack:
             # attack and switch True, or retreat and switch False
             breakout_msg = 'user changed switch, pause canceled'
             break_out = True
@@ -592,6 +604,11 @@ def find_index(current_angle, program, attack=True):
 STATE_IDLE = 'IDLE'
 STATE_ATTACK = 'ATTACK'
 STATE_RETREAT = 'RETREAT'
+# Stage 7: FAULT path, not part of the normal attack->retreat flow. Entered
+# only when the bottom limit switch trips during an ATTACK (e.g. a Peek A
+# Boo dip reaching the home stop). Runs ret_fault straight home, ignoring
+# the direction switch, then normal dispatch resumes.
+STATE_FAULT_RETREAT = 'FAULT_RETREAT'
 STATE_SHUTDOWN = 'SHUTDOWN'
 ##### /STATES #####
 
@@ -699,6 +716,15 @@ ret_dict = {'R.Standard': ret_standard,
             'R.Just Checking, Don\'t Trust Ya': ret_just_checking,
             'R.Ever Slower': ret_ever_slower}
 
+# Stage 7 fault retreat: NOT in ret_dict/ret_array, never chosen randomly.
+# One direct move home (no choreography, no upward moves, no holds) capped
+# at a final-approach speed, then the standard settle. It ends the same way
+# a normal retreat does: the limit-switch check in run_trajectory stops the
+# arm wherever the switch is pressed. Last step equals SOFT_LANDING so the
+# (deferred) SOFT_LANDING append in the retreat dispatch never mutates it.
+ret_fault = [(HOME_LOW, 60, None, YELLOW),
+             (None, None, 0.25)]
+
 # Set default programs
 att_default = 'A.Standard'
 ret_default = 'R.Standard'
@@ -723,6 +749,10 @@ shutdown_timer = time.monotonic()
 
 # current machine state - arm starts parked and idle
 state = STATE_IDLE
+
+# Stage 7: set when the limit switch trips during an ATTACK; consumed by the
+# next dispatch, which enters STATE_FAULT_RETREAT instead of reading switches
+fault_retreat_pending = False
 
 first_run = True
 
@@ -807,7 +837,16 @@ while True:
         relay_pin.value = False
         state = STATE_SHUTDOWN
 
-    if direction_switch.value == False:
+    if fault_retreat_pending:
+        # Stage 7 FAULT: the limit switch tripped mid-attack. Takes priority
+        # over the switch-based dispatch below, which would otherwise see the
+        # direction switch still in the attack position and restart an
+        # attack from the hard stop.
+        fault_retreat_pending = False
+        msg = '**********FAULT RETREAT (limit switch hit during attack)**********'
+        state = STATE_FAULT_RETREAT
+        program = ret_fault
+    elif direction_switch.value == False:
         seed = int.from_bytes(urandom(4), 'big')
         msg = '**********ATTACK!**********'
         state = STATE_ATTACK
@@ -855,10 +894,13 @@ while True:
         if state != STATE_SHUTDOWN:
             state = STATE_IDLE
 
-    if state in (STATE_ATTACK, STATE_RETREAT):
+    if state in (STATE_ATTACK, STATE_RETREAT, STATE_FAULT_RETREAT):
         print(msg)
 
         attacking = state == STATE_ATTACK
+        # fault retreat walks exactly like a retreat (attacking False), but
+        # with the direction-switch aborts disabled
+        faulted = state == STATE_FAULT_RETREAT
 
         program_index = find_index(current_angle=current_angle,
                         program=program, attack=attacking)
@@ -873,6 +915,7 @@ while True:
         n_steps = len(program_slice)
         step_num = 0
         break_out = False
+        limit_hit = False
         while step_num < n_steps:
             # reset shutdown_timer while loop is running
             # shutdown_timer = time.monotonic()
@@ -882,7 +925,7 @@ while True:
             if i[2]:
                 color = step_color(i)
                 set_target_color(color)
-                break_out = pause(i[2], attacking)
+                break_out = pause(i[2], attacking, faulted)
                 step_num += 1
             elif (not is_move_step(i)
                     or move_direction(current_angle, i[0]) == 0):
@@ -908,9 +951,8 @@ while True:
                     j += 1
                 segments = plan_trajectory(current_angle, run)
                 color = segments[-1][12]
-                current_angle, break_out = run_trajectory(current_angle,
-                                                          segments,
-                                                          attacking)
+                current_angle, break_out, limit_hit = run_trajectory(
+                    current_angle, segments, attacking, faulted)
                 step_num = j
 
             if break_out:
@@ -918,6 +960,15 @@ while True:
                 # reset the shutdown timer to start counting down after
                 # program is executed
                 shutdown_timer = time.monotonic()
+                # Stage 7 FAULT detection: the limit switch belongs to the
+                # home position and should only be reached by a retreat. If
+                # it trips during an ATTACK, abandon the rest of the attack
+                # (the `break` below skips all remaining moves/holds) and
+                # flag a fault retreat for the very next dispatch.
+                if limit_hit and state == STATE_ATTACK:
+                    print('FAULT: limit switch hit during attack -- '
+                          'abandoning attack, fault retreat to home')
+                    fault_retreat_pending = True
                 break
 
     if limit_switch.value != limit_switch_last:
