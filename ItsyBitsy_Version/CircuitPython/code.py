@@ -14,6 +14,10 @@ from adafruit_debouncer import Debouncer
 
 
 ##### CONSTANTS  #####
+# when True, hardware-affecting writes (servo PWM, NeoPixel) are skipped and
+# only logged via print() -- used for safe dry-run testing on real hardware
+DRY_RUN = False
+
 # shutoff timeout (seconds)
 SHUTDOWN_TIMEOUT = 10
 
@@ -127,7 +131,8 @@ def angle_to_duty(angle, frequency=50):
 def go_to_angle(dest_angle):
     '''move servo directly to angle'''
     print(f'moving to: {dest_angle}')
-    servo.duty_cycle = angle_to_duty(dest_angle)
+    if not DRY_RUN:
+        servo.duty_cycle = angle_to_duty(dest_angle)
 
 def rotate_to_angle(current_angle, dest_angle, attack, speed=0.08):
     '''rotate from current_angle to dest_angle at speed
@@ -184,7 +189,8 @@ def rotate_to_angle(current_angle, dest_angle, attack, speed=0.08):
 
             # if over-run in positive or negative, set to max or min as appropriate
             current_angle = check_angle(current_angle)
-            servo.duty_cycle = angle_to_duty(current_angle)
+            if not DRY_RUN:
+                servo.duty_cycle = angle_to_duty(current_angle)
 
     current_angle = check_angle(current_angle)
     print('')
@@ -364,6 +370,8 @@ ret_test = None
 limit_switch_last = None
 # last state of direction switch
 direction_switch_last = None
+# last state of parked flag (for transition logging only)
+is_parked_last = None
 
 # global timer
 timer = time.monotonic()
@@ -405,6 +413,10 @@ while True:
     is_parked = True if limit_switch.value and direction_switch.value else False
     is_timedout = True if time.monotonic() - shutdown_timer >= SHUTDOWN_TIMEOUT else False
 
+    if is_parked != is_parked_last:
+        print(f'parked state transition: {is_parked}')
+        is_parked_last = is_parked
+
     if is_parked == False:
         # reset the shutdown timer
         # shutdown_timer = time.monotonic()
@@ -412,8 +424,10 @@ while True:
         is_timedout = False
         is_shutdown = False
     else:
-        pixels.fill(BLACK)
-        pixels.show()
+        print('parked: setting pixels to BLACK')
+        if not DRY_RUN:
+            pixels.fill(BLACK)
+            pixels.show()
 
     if is_parked and is_timedout and not is_shutdown:
         print('sending shutdown pulse')
@@ -485,8 +499,9 @@ while True:
             except IndexError:
                 color = BLACK
             print(f'color: {color}')
-            pixels.fill(color)
-            pixels.write()
+            if not DRY_RUN:
+                pixels.fill(color)
+                pixels.write()
             # check if this program step is a pause step
             if i[2]:
                 break_out = pause(i[2])
