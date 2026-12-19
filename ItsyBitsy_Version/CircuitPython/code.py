@@ -821,6 +821,48 @@ att_dict = {'A.Standard': att_standard,
             'A.Hurry Up and Wait': att_hurry_wait,
             'A.Ever Slower': att_ever_slower}
 
+# Stage 9: NEW attack patterns, on probation. Deliberately NOT in att_dict /
+# att_array, so random.choice never picks them. They are built and
+# validated at boot exactly like the programs above (see att_test_desc_dict
+# below) and can only be run by setting att_test to one of the names in
+# att_test_dict, e.g.  att_test = 'A.Fake Out'
+# Once each is hardware-verified, move its entry into att_dict to put it in
+# the normal random rotation.
+
+# fake-out: lunge partway, genuinely reverse (the planner stops at the
+# reversal, so it reads as a feint), brief beat, then commit to the switch.
+# The reversal dips back to 85 -- far above HOME_LOW, so it can never reach
+# the limit switch.
+att_fake_out = [(130, 220, None, RED),
+                (85, 180, None, PURPLE),
+                (None, None, .4, PURPLE),
+                (HOME_HIGH - 12, 250, None, RED),
+                (HOME_HIGH, 70, None, RED)]
+
+# hesitation: normal-speed approach that stops dead mid-swing for a long,
+# suspenseful hold (longer than Hurry Up and Wait's, and mid-travel rather
+# than near the switch), then slowly finishes the job.
+att_hesitation = [(110, 200, None, YELLOW),
+                  (None, None, 4.5, PURPLE),
+                  (HOME_HIGH - 15, 120, None, YELLOW),
+                  (HOME_HIGH, 60, None, ORANGE)]
+
+# multi-stage: slow, creeping graduated advances with short holds, then a
+# fast decisive lunge that still drops to a normal final-approach cap for
+# the last 10 degrees into the switch.
+att_stalk_pounce = [(70, 60, None, NAVY),
+                    (None, None, .6, NAVY),
+                    (90, 50, None, NAVY),
+                    (None, None, .6, NAVY),
+                    (110, 50, None, PURPLE),
+                    (None, None, 1.0, PURPLE),
+                    (HOME_HIGH - 10, 280, None, RED),
+                    (HOME_HIGH, 80, None, RED)]
+
+att_test_dict = {'A.Fake Out': att_fake_out,
+                 'A.Hesitation': att_hesitation,
+                 'A.Stalk and Pounce': att_stalk_pounce}
+
 
 ret_standard = [(150, 220, None, BLUE),
                 (70, 220, None, BLUE),
@@ -893,10 +935,16 @@ ret_fault = [(HOME_LOW, 60, None, YELLOW),
 # deliberately NOT here -- the safety path stays fixed and deterministic.
 att_desc_dict = {}
 ret_desc_dict = {}
+# Stage 9: descriptors for the on-probation attacks (att_test_dict). Same
+# build/validate pipeline, kept separate so they stay out of random rotation.
+att_test_desc_dict = {}
 try:
     for _name, _prog in att_dict.items():
         att_desc_dict[_name] = validate_descriptor(_name, _prog,
                                                    build_descriptor(_prog))
+    for _name, _prog in att_test_dict.items():
+        att_test_desc_dict[_name] = validate_descriptor(
+            _name, _prog, build_descriptor(_prog))
     for _name, _prog in ret_dict.items():
         ret_desc_dict[_name] = validate_descriptor(_name, _prog,
                                                    build_descriptor(_prog))
@@ -915,8 +963,21 @@ ret_default = 'R.Standard'
 
 # set these equal to a particular program to override random choice
 # set to `None` for random choice
+# att_test may also be a program NAME (string) from att_dict or
+# att_test_dict; a freshly jittered program is then sampled from its
+# descriptor on every attack. To hardware-test the Stage 9 attacks:
+#   att_test = 'A.Fake Out'
+#   att_test = 'A.Hesitation'
+#   att_test = 'A.Stalk and Pounce'
 att_test = None
 ret_test = None
+
+if isinstance(att_test, str) and not (att_test in att_desc_dict
+                                      or att_test in att_test_desc_dict):
+    # a typo here would otherwise crash at the first attack with the relay
+    # latched on -- fail at boot and release the relay instead
+    send_shutdown_pulse()
+    raise ValueError(f'att_test: unknown program name "{att_test}"')
 
 # last state of limit switch
 limit_switch_last = None
@@ -1047,7 +1108,15 @@ while True:
         # override with test attack
         if att_test:
             print('using test attack program')
-            program = att_test
+            if isinstance(att_test, str):
+                print(f'TEST PROGRAM: {att_test}')
+                if att_test in att_test_desc_dict:
+                    program = sample_program(att_test_desc_dict[att_test])
+                else:
+                    program = sample_program(att_desc_dict[att_test])
+                print_program(program)
+            else:
+                program = att_test
     elif direction_switch.value == True and limit_switch.value == False:
         seed = int.from_bytes(urandom(4), 'big')
         msg = '**********RETREAT!**********'
