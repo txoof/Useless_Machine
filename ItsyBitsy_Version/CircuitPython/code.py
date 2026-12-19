@@ -1,10 +1,8 @@
 import board
 import digitalio
 import time
-# import pulseio
 import pwmio
 import neopixel
-from os import urandom
 import random
 
 
@@ -57,7 +55,6 @@ RELAY_OFF_PHY = board.D13
 PIXEL_PWM_PHY = board.A1
 NUM_PIX = 7
 PIX_BRIGHT_MAX = 1
-PIX_BRIGHT_MIN = 0.01
 RED = (255, 0, 0)
 RED_LT = (240,128,128)
 ORANGE = (255, 128, 0)
@@ -114,10 +111,6 @@ HEARTBEAT_STEP = 0.3  # TUNABLE: seconds between color updates. Coarse on
 # min and max duty cycle for PWM servo 0.5==0 degrees; 2.5==180 degrees
 DUTY_MIN = 0.5 # 0 degrees
 DUTY_MAX = 2.5 # 180 degrees
-
-# min and max step size for rotating servo (degrees)
-RESOLUTION_MIN = 0.04 # smallest angle steps to take when moving
-RESOLUTION_MAX = 6 # largest angle steps to take when moving
 
 # Program step `speed` values are LITERAL degrees/second, used as the MAXIMUM
 # (cap) speed for that segment by the whole-run trapezoidal planner in
@@ -815,8 +808,6 @@ att_ever_slower = [(90, 180, None, RED),
                    (150, 50, None, PINK),
                    (HOME_HIGH, 40, None, PINK)]
 
-att_array = [att_standard, att_peek_a_boo, att_hurry_wait, att_ever_slower]
-
 # Stage 9: hardware-verified attack patterns, now in att_dict below and so
 # in normal random rotation. They are built and validated at boot the same
 # way as the rest of att_dict (see att_desc_dict below).
@@ -865,16 +856,8 @@ ret_ever_slower = [(150, 180, None, RED),
                    (130, 100, None, ORANGE_LT),
                    (80, 70, None, ORANGE),
                    (50, 50, None, PINK),
-                   # (HOME_LOW - 5, .01, None, PINK),
                    (HOME_LOW, 40, None, BLUE),
                    (None, None, .25)]
-
-                   # (90, .3, None, RED),
-                   # (110, .2, None, RED_LT),
-                   # (130, .1, None, ORANGE_LT),
-                   # (145, .05, None, ORANGE),
-                   # (150, .02, None, PINK),
-                   # (HOME_HIGH, .01, None, PINK)]
 
 ret_just_checking = [(150, 160, None, BLUE),
                      (None, None, 1, NAVY),
@@ -903,13 +886,12 @@ ret_aggressive = [(150, 280, None, NAVY),
 
 
 
-ret_array = [ret_standard, ret_aggressive, ret_just_checking, ret_ever_slower]
 ret_dict = {'R.Standard': ret_standard,
             'R.Aggressive': ret_aggressive,
             'R.Just Checking, Don\'t Trust Ya': ret_just_checking,
             'R.Ever Slower': ret_ever_slower}
 
-# Stage 7 fault retreat: NOT in ret_dict/ret_array, never chosen randomly.
+# Stage 7 fault retreat: NOT in ret_dict, never chosen randomly.
 # One direct move home (no choreography, no upward moves, no holds) capped
 # at a final-approach speed, then the standard settle. It ends the same way
 # a normal retreat does: the limit-switch check in run_trajectory stops the
@@ -1010,8 +992,6 @@ current_display_color = BLACK
 target_color = BLACK
 last_pixel_time = None
 logged_target_color = None
-
-seed = int.from_bytes(urandom(4), 'big')
 ##### /GLOBALS #####
 
 # make sure the arm is parked to start
@@ -1086,7 +1066,6 @@ while True:
         state = STATE_FAULT_RETREAT
         program = ret_fault
     elif direction_switch.value == False:
-        seed = int.from_bytes(urandom(4), 'big')
         msg = '**********ATTACK!**********'
         state = STATE_ATTACK
 
@@ -1095,7 +1074,6 @@ while True:
             print(f'first run after boot using default program: {att_default}')
             program = sample_program(att_desc_dict[att_default])
         else:
-            # program = random.choice(att_array)
             program_name = random.choice(list(att_dict.keys()))
             print(f'PROGRAM: {program_name}')
             program = sample_program(att_desc_dict[program_name])
@@ -1115,7 +1093,6 @@ while True:
             else:
                 program = att_test
     elif direction_switch.value == True and limit_switch.value == False:
-        seed = int.from_bytes(urandom(4), 'big')
         msg = '**********RETREAT!**********'
         state = STATE_RETREAT
 
