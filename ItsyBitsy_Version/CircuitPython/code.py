@@ -913,8 +913,9 @@ ret_dict = {'R.Standard': ret_standard,
 # One direct move home (no choreography, no upward moves, no holds) capped
 # at a final-approach speed, then the standard settle. It ends the same way
 # a normal retreat does: the limit-switch check in run_trajectory stops the
-# arm wherever the switch is pressed. Last step equals SOFT_LANDING so the
-# (deferred) SOFT_LANDING append in the retreat dispatch never mutates it.
+# arm wherever the switch is pressed. Its last step is SOFT_LANDING, like
+# every retreat (the normal retreat dispatch enforces this for ret_dict
+# programs; ret_fault bypasses that dispatch, so it carries it explicitly).
 ret_fault = [(HOME_LOW, 60, None, YELLOW),
              (None, None, 0.25)]
 
@@ -1118,8 +1119,6 @@ while True:
         msg = '**********RETREAT!**********'
         state = STATE_RETREAT
 
-        if program is not None and not program[-1] == SOFT_LANDING:
-            program.append(SOFT_LANDING)
         # always run standard program on boot
         if first_run:
             print(f'first run after boot using default program: {ret_default}')
@@ -1137,6 +1136,13 @@ while True:
         if ret_test:
             print('using test attack program')
             program = ret_test
+
+        # every retreat must end with SOFT_LANDING. Checked on the program
+        # actually selected for THIS run (after the ret_test override), and
+        # never mutated in place -- a new list is built instead, so neither
+        # ret_test nor any other shared program table can be altered.
+        if not program or program[-1] != SOFT_LANDING:
+            program = program + [SOFT_LANDING]
     else:
         msg = 'none'
         if state != STATE_SHUTDOWN:
