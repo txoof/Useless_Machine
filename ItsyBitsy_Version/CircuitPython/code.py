@@ -81,14 +81,19 @@ DUTY_MAX = 2.5 # 180 degrees
 RESOLUTION_MIN = 0.04 # smallest angle steps to take when moving
 RESOLUTION_MAX = 6 # largest angle steps to take when moving
 
-# Stage 3: converts the existing `speed` parameter (historically ~0-1) into
-# real degrees/second for the time-based eased trajectory in
-# rotate_to_angle(). The conservative initial value of 15 was hardware-
-# verified (eased motion + early-break behavior confirmed safe), and was
-# bumped up 3x to 45 as a moderate next step. 45 was still too slow for
-# the aggressive attack pattern, so it has been bumped again (2x) to
-# 90 -- still tunable.
-SPEED_TO_DEG_PER_SEC = 90
+# Program step `speed` values are LITERAL degrees/second (the mean speed of
+# each eased segment in rotate_to_angle()). They are no longer the legacy
+# ~0-1 "degrees per loop iteration" values from the old fixed-step motion
+# system. This multiplier is applied uniformly to every step so overall
+# speed can be tuned with one constant change instead of editing every
+# program. 1.0 == use the authored deg/sec values as-is.
+# Deliberately reduced to 0.5 for the first hardware test of the new
+# literal-deg/sec speed data -- the fastest program's ~280 deg/sec cruise
+# speed may approach or exceed the real servo's physical slew rate, and
+# there's no position feedback to detect desync if it does. Raise back
+# toward 1.0 once confirmed the servo isn't struggling/lagging at these
+# new speeds.
+GLOBAL_SPEED_MULTIPLIER = 0.5
 
 # max, min angle
 ANGLE_MIN = 0
@@ -188,9 +193,9 @@ def move_direction(from_angle, to_angle):
 def is_move_step(step):
     '''True if a program step is a real (non-pause, non-degenerate) move'''
     return (not step[2] and step[0] is not None and step[1] is not None
-            and step[1] * SPEED_TO_DEG_PER_SEC >= 0.0001)
+            and step[1] * GLOBAL_SPEED_MULTIPLIER >= 0.0001)
 
-def rotate_to_angle(current_angle, dest_angle, attack, speed=0.08,
+def rotate_to_angle(current_angle, dest_angle, attack, speed=100,
                     ease_in=0.0, ease_out=0.0):
     '''rotate from current_angle to dest_angle at speed, following a real
     elapsed-time, eased (smoothstep) trajectory. Still a single blocking
@@ -201,8 +206,8 @@ def rotate_to_angle(current_angle, dest_angle, attack, speed=0.08,
         current_angle (real): angle between SERVO_MIN and SERVO_MAX
         dest_angle (real): angle between SERVO_MIN and SERVO_MAX
         attack (bool): True - arm moves out (ccw), False - arm moves in (cw)
-        speed (real): between 0 and 1, converted to deg/sec via
-                      SPEED_TO_DEG_PER_SEC
+        speed (real): literal degrees/second (mean speed of the eased
+                      segment), scaled by GLOBAL_SPEED_MULTIPLIER
         ease_in, ease_out (real, [0, 1]): normalized start/end velocity
                       passed straight through to ease_profile -- 0 eases
                       fully to/from a stop, 1 is no easing at this
@@ -234,7 +239,7 @@ def rotate_to_angle(current_angle, dest_angle, attack, speed=0.08,
     start_angle = check_angle(current_angle)
     dest_angle = check_angle(dest_angle)
     distance = abs(dest_angle - start_angle)
-    deg_per_sec = speed * SPEED_TO_DEG_PER_SEC
+    deg_per_sec = speed * GLOBAL_SPEED_MULTIPLIER
 
     # guard against a zero/near-zero distance move or a degenerate
     # speed/deg_per_sec (which would divide by ~0) -- just no-op
@@ -364,40 +369,42 @@ STATE_SHUTDOWN = 'SHUTDOWN'
 # Attack/Retreat routines
 # Format: [(angle, speed, pause, color), ()]
 # angle(real: 0-180),
-# speed(real: 0.01-1),
+# speed(real): LITERAL degrees/second (mean speed of the eased segment),
+#              scaled globally by GLOBAL_SPEED_MULTIPLIER. Cruise segments
+#              ~150-280 deg/sec; final approach into a switch ~40-80.
 # sec. pause(real)
 # color(3-tuple of int)
 ## TODO:  move to external file
 
 
 # coy
-att_peek_a_boo = [(62, .3, None, PINK), (None, None, 1, PINK),
-              (HOME_LOW+2, .7, None, CYAN), (None, None, .5, CYAN),
-              (70, .3, None, PINK), (None, None, 1, PINK),
-              (HOME_LOW+2, .7, None, CYAN), (None, None, .5, CYAN),
-              (HOME_HIGH-10, .6, None, ORANGE),
-              (HOME_HIGH, .1, None, ORANGE)]
+att_peek_a_boo = [(62, 100, None, PINK), (None, None, 1, PINK),
+              (HOME_LOW+2, 220, None, CYAN), (None, None, .5, CYAN),
+              (70, 100, None, PINK), (None, None, 1, PINK),
+              (HOME_LOW+2, 220, None, CYAN), (None, None, .5, CYAN),
+              (HOME_HIGH-10, 200, None, ORANGE),
+              (HOME_HIGH, 70, None, ORANGE)]
 
 # standard in and out
-att_standard = [(90, .8, None, RED),
-                   (110, .7, None, RED),
-                   (HOME_HIGH - 15, .7, None, RED),
-                   (HOME_HIGH, .1, None, RED)]
+att_standard = [(90, 220, None, RED),
+                   (110, 200, None, RED),
+                   (HOME_HIGH - 15, 200, None, RED),
+                   (HOME_HIGH, 70, None, RED)]
 
 #hurry up and wait
-att_hurry_wait = [(90, .9, None, GREEN),
-                  (130, .9, None, GREEN),
-                  (150, .9, None, GREEN),
+att_hurry_wait = [(90, 250, None, GREEN),
+                  (130, 250, None, GREEN),
+                  (150, 250, None, GREEN),
                   (None, None, 4, GREEN_DK),
-                  (HOME_HIGH, .1, None, GREEN)]
+                  (HOME_HIGH, 60, None, GREEN)]
 
 
-att_ever_slower = [(90, .3, None, RED),
-                   (110, .2, None, RED_LT),
-                   (130, .1, None, ORANGE_LT),
-                   (145, .05, None, ORANGE),
-                   (150, .02, None, PINK),
-                   (HOME_HIGH, .01, None, PINK)]
+att_ever_slower = [(90, 180, None, RED),
+                   (110, 140, None, RED_LT),
+                   (130, 100, None, ORANGE_LT),
+                   (145, 70, None, ORANGE),
+                   (150, 50, None, PINK),
+                   (HOME_HIGH, 40, None, PINK)]
 
 att_array = [att_standard, att_peek_a_boo, att_hurry_wait, att_ever_slower]
 att_dict = {'A.Standard': att_standard,
@@ -406,20 +413,20 @@ att_dict = {'A.Standard': att_standard,
             'A.Ever Slower': att_ever_slower}
 
 
-ret_standard = [(150, .6, None, BLUE),
-                (70, .6, None, BLUE),
-                (60, .4, None, BLUE),
-                (50, .2, None, BLUE),
-                (HOME_LOW, .05, None, BLUE),
+ret_standard = [(150, 220, None, BLUE),
+                (70, 220, None, BLUE),
+                (60, 160, None, BLUE),
+                (50, 110, None, BLUE),
+                (HOME_LOW, 60, None, BLUE),
                 (None, None, .25)]
 
-ret_ever_slower = [(150, .3, None, RED),
-                   (145, .2, None, RED_LT),
-                   (130, .1, None, ORANGE_LT),
-                   (80, .05, None, ORANGE),
-                   (50, .02, None, PINK),
+ret_ever_slower = [(150, 180, None, RED),
+                   (145, 140, None, RED_LT),
+                   (130, 100, None, ORANGE_LT),
+                   (80, 70, None, ORANGE),
+                   (50, 50, None, PINK),
                    # (HOME_LOW - 5, .01, None, PINK),
-                   (HOME_LOW, .01, None, BLUE),
+                   (HOME_LOW, 40, None, BLUE),
                    (None, None, .25)]
 
                    # (90, .3, None, RED),
@@ -429,29 +436,29 @@ ret_ever_slower = [(150, .3, None, RED),
                    # (150, .02, None, PINK),
                    # (HOME_HIGH, .01, None, PINK)]
 
-ret_just_checking = [(150, .5, None, BLUE),
+ret_just_checking = [(150, 160, None, BLUE),
                      (None, None, 1, NAVY),
-                     (120, .5, None, BLUE),
+                     (120, 160, None, BLUE),
                      (None, None, 1, NAVY),
-                     (50, .8, None, BLUE),
+                     (50, 230, None, BLUE),
                      (None, None, .5, NAVY),
-                     (62, .3, None, RED),
+                     (62, 100, None, RED),
                      (None, None, 1.25, NAVY),
-                     (50, .1, None, BLUE),
+                     (50, 60, None, BLUE),
                      (None, None, .5, NAVY),
-                     (62, .3, None, RED),
+                     (62, 100, None, RED),
                      (None, None, 1.25, NAVY),
-                     (50, .1, None, BLUE),
+                     (50, 60, None, BLUE),
                      (None, None, .5),
-                     (100, .6, None, PINK),
+                     (100, 200, None, PINK),
                      (None, None, 1.25, NAVY),
-                     (50, .4, None, BLUE),
-                     (HOME_LOW, 0.05, None, BLUE)]
+                     (50, 150, None, BLUE),
+                     (HOME_LOW, 60, None, BLUE)]
 
-ret_aggressive = [(150, .9, None, NAVY),
-               (70, .9, None, NAVY),
-               (50, .6, None, NAVY),
-               (HOME_LOW, 0.05, None, NAVY),
+ret_aggressive = [(150, 280, None, NAVY),
+               (70, 280, None, NAVY),
+               (50, 200, None, NAVY),
+               (HOME_LOW, 70, None, NAVY),
                (None, None, 0.25)] # all retreat programs need this at the end to ensure it stops
 
 
