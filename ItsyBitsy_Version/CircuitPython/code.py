@@ -19,7 +19,7 @@ from adafruit_debouncer import Debouncer
 DRY_RUN = False
 
 # shutoff timeout (seconds)
-SHUTDOWN_TIMEOUT = 10
+SHUTDOWN_TIMEOUT = 30
 
 # endstop positions for arm - determine these through trial and error
 HOME_LOW = 43
@@ -78,6 +78,37 @@ BLACK = (0, 0, 0)
 # quick, deliberate fade rather than a slow crossfade, but long enough that
 # color changes no longer look like an instant hard cut.
 FADE_TIME = 0.2
+
+# Stage 6: parked/idle "heartbeat" -- a repeating bright-red/dim-blue pulse
+# shown while the arm is parked and waiting (and not yet timed out), so idle
+# reads as "alive, waiting" rather than just going dark. It is purely a
+# visual target fed into the existing Stage 5 fade engine (set_target_color /
+# step_pixel_fade) -- it never touches shutdown_timer or the timeout check,
+# and the arm still shuts down on schedule underneath it.
+#
+# The cycle is a 3-leg piecewise ramp between keyframe colors:
+#   dim blue -> bright red       (ramp up, quick)
+#   bright red -> dim red        (ramp down, part 1)
+#   dim red -> dim blue          (ramp down, part 2, closes the loop)
+# Keyframe colors are plain (R, G, B) 0-255 tuples (no separate brightness
+# scalar) so the bright-red peak can be driven to full intensity while the
+# dim colors stay clearly dimmer for contrast, per explicit request.
+HEARTBEAT_BRIGHT_RED = (255, 0, 0)  # TUNABLE: peak color, full intensity
+HEARTBEAT_DIM_RED = (40, 0, 0)      # TUNABLE: end of ramp-down part 1
+HEARTBEAT_DIM_BLUE = (0, 0, 40)     # TUNABLE: cycle's low point
+
+HEARTBEAT_RAMP_UP_TIME = 1.2    # TUNABLE: seconds, dim blue -> bright red
+HEARTBEAT_RAMP_DOWN_1_TIME = 1.5  # TUNABLE: seconds, bright red -> dim red
+HEARTBEAT_RAMP_DOWN_2_TIME = 2.3  # TUNABLE: seconds, dim red -> dim blue
+# total cycle length, derived from the three leg durations above
+HEARTBEAT_PERIOD = (HEARTBEAT_RAMP_UP_TIME + HEARTBEAT_RAMP_DOWN_1_TIME
+                     + HEARTBEAT_RAMP_DOWN_2_TIME)
+
+HEARTBEAT_STEP = 0.3  # TUNABLE: seconds between color updates. Coarse on
+                      # purpose (not every tick) so the fade engine still
+                      # has room to ease between successive targets, and so
+                      # set_target_color's change-logging doesn't spam from
+                      # a target that's perpetually jittering by a hair
 
 
 # min and max duty cycle for PWM servo 0.5==0 degrees; 2.5==180 degrees
@@ -213,6 +244,39 @@ def step_color(step):
         return step[3]
     except IndexError:
         return BLACK
+
+def lerp_color(c0, c1, frac):
+    '''linearly interpolate between two (r, g, b) colors, frac in [0.0, 1.0]'''
+    r0, g0, b0 = c0
+    r1, g1, b1 = c1
+    return (r0 + (r1 - r0) * frac,
+            g0 + (g1 - g0) * frac,
+            b0 + (b1 - b0) * frac)
+
+def heartbeat_color(t):
+    '''pulsing target color for the parked/idle heartbeat at time t (seconds,
+    e.g. time.monotonic()): a repeating 3-leg ramp dim blue -> bright red
+    (up), bright red -> dim red (down, part 1), dim red -> dim blue (down,
+    part 2, closing the loop). t is quantized to HEARTBEAT_STEP so the
+    target only changes a few times a second instead of every tick -- the
+    Stage 5 fade engine (FADE_TIME) then smooths each small step into the
+    next, which is what actually makes the pulse look like a continuous
+    glide rather than a sequence of jumps.'''
+    quantized_t = int(t / HEARTBEAT_STEP) * HEARTBEAT_STEP
+    phase = quantized_t % HEARTBEAT_PERIOD
+
+    if phase < HEARTBEAT_RAMP_UP_TIME:
+        frac = phase / HEARTBEAT_RAMP_UP_TIME
+        c0, c1 = HEARTBEAT_DIM_BLUE, HEARTBEAT_BRIGHT_RED
+    elif phase < HEARTBEAT_RAMP_UP_TIME + HEARTBEAT_RAMP_DOWN_1_TIME:
+        frac = (phase - HEARTBEAT_RAMP_UP_TIME) / HEARTBEAT_RAMP_DOWN_1_TIME
+        c0, c1 = HEARTBEAT_BRIGHT_RED, HEARTBEAT_DIM_RED
+    else:
+        frac = ((phase - HEARTBEAT_RAMP_UP_TIME - HEARTBEAT_RAMP_DOWN_1_TIME)
+                / HEARTBEAT_RAMP_DOWN_2_TIME)
+        c0, c1 = HEARTBEAT_DIM_RED, HEARTBEAT_DIM_BLUE
+
+    return lerp_color(c0, c1, frac)
 
 def set_target_color(c):
     '''set the color the fade engine eases current_display_color toward
@@ -716,9 +780,19 @@ while True:
         if state == STATE_SHUTDOWN:
             state = STATE_IDLE
     else:
-        if parked_changed:
-            print('parked: easing pixels to BLACK')
-        set_target_color(BLACK)
+        # Stage 6: while parked and still within the pre-shutdown window,
+        # show the slow hue-cycling heartbeat instead of holding at BLACK.
+        # `timedout` and `state` were already finalized above (including the
+        # parked_changed reset), so this purely overlays the existing
+        # shutdown_timer/timedout logic rather than affecting it.
+        if timedout or state == STATE_SHUTDOWN:
+            if parked_changed:
+                print('parked: easing pixels to BLACK')
+            set_target_color(BLACK)
+        else:
+            if parked_changed:
+                print('parked: easing pixels to heartbeat')
+            set_target_color(heartbeat_color(time.monotonic()))
 
     # ease the displayed pixel color toward whatever the current target is
     # (set above when parked, or by the attack/retreat program below) --
